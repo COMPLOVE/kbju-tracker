@@ -1,8 +1,11 @@
-const CACHE = 'kbju-tracker-v3';
+const CACHE = 'kbju-tracker-v4';
 const ASSETS = [
   './',
   './index.html',
   './manifest.json',
+  './icons/icon.svg',
+  './icons/icon-192.png',
+  './icons/icon-512.png',
   './css/styles.css',
   './js/storage.js',
   './js/scoring.js',
@@ -13,8 +16,7 @@ const ASSETS = [
   './js/recaps.js',
   './js/quests.js',
   './js/gemini.js',
-  './js/app.js',
-  './icons/icon.svg'
+  './js/app.js'
 ];
 
 self.addEventListener('install', event => {
