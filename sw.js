@@ -1,4 +1,4 @@
-const CACHE = 'kbju-tracker-v9';
+const CACHE = 'kbju-tracker-v11';
 const ASSETS = [
   './',
   './index.html',

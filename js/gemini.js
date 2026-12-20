@@ -40,7 +40,7 @@
       displayName: String(model.displayName || model.name)
     })).filter(model => model.name);
   }
-  async function generate(key, model, text) {
+  async function generateParts(key, model, parts) {
     if (!key) throw new Error('Сначала укажите API-ключ Gemini в настройках.');
     let response;
     try {
@@ -48,7 +48,7 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          contents: [{ parts: [{ text }] }],
+          contents: [{ parts }],
           generationConfig: { responseMimeType: 'application/json', temperature: 0.2 }
         })
       });
@@ -63,6 +63,9 @@
     if (!output) throw new Error('Gemini вернул пустой ответ. Попробуйте ещё раз.');
     return output;
   }
+  async function generate(key, model, text) {
+    return generateParts(key, model, [{ text }]);
+  }
   async function check(key, model) {
     const output = await generate(key, model, 'Верни строго JSON без пояснений: {"ok":true}');
     let parsed;
@@ -71,6 +74,129 @@
     }
     if (parsed.ok !== true) throw new Error('Ключ отвечает, но тестовый ответ Gemini имеет неожиданный формат.');
     return true;
+  }
+  function parsePhotoResult(output) {
+    let result;
+    try { result = JSON.parse(window.KBJU.Parser.stripMarkdownJson(output)); } catch (_) {
+      throw new Error('Gemini вернул некорректный JSON по фотографии. Попробуйте ещё раз.');
+    }
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new Error('Ответ Gemini по фотографии имеет неверный формат.');
+    }
+    if (result.status === 'need_clarification') {
+      const questions = Array.isArray(result.questions)
+        ? result.questions.filter(question => typeof question === 'string').map(question => question.trim()).filter(Boolean)
+        : [];
+      if (typeof result.detectedSummary !== 'string' || !result.detectedSummary.trim() ||
+        questions.length < 1 || questions.length > 3) {
+        throw new Error('Gemini запросил уточнение, но вернул неполное описание или неверный список вопросов.');
+      }
+      return {
+        status: 'need_clarification',
+        detectedSummary: result.detectedSummary.trim(),
+        questions
+      };
+    }
+    if (result.status !== 'ready' || !Array.isArray(result.meals) || !result.meals.length) {
+      throw new Error('В ответе Gemini ожидался статус ready и хотя бы одно блюдо.');
+    }
+    const allowedMealTypes = ['breakfast', 'lunch', 'dinner', 'snack'];
+    const meals = result.meals.map((meal, index) => {
+      const label = 'Блюдо #' + (index + 1);
+      if (!meal || typeof meal !== 'object' || Array.isArray(meal)) {
+        throw new Error(label + ': неверный формат в ответе Gemini.');
+      }
+      if (typeof meal.name !== 'string' || !meal.name.trim()) {
+        throw new Error(label + ': не указано название.');
+      }
+      if (!allowedMealTypes.includes(meal.meal_type)) {
+        throw new Error(label + ': указан неизвестный приём пищи.');
+      }
+      const grams = Number(meal.grams);
+      if (!Number.isFinite(grams) || grams <= 0) {
+        throw new Error(label + ': граммы должны быть больше 0.');
+      }
+      const normalized = { meal_type: meal.meal_type, name: meal.name.trim(), grams };
+      ['kcal', 'protein', 'fat', 'carbs', 'fiber'].forEach(key => {
+        const value = Number(meal[key]);
+        if (meal[key] === undefined || meal[key] === null || !Number.isFinite(value) || value < 0) {
+          throw new Error(label + ': поле «' + key + '» должно быть числом не меньше 0.');
+        }
+        normalized[key] = value;
+      });
+      normalized.emoji = typeof meal.emoji === 'string' && meal.emoji.trim()
+        ? meal.emoji.trim() : '🍽️';
+      return normalized;
+    });
+    return { status: 'ready', meals };
+  }
+  async function analyzeMealPhoto(key, model, photoBase64, hint, foodRules, clarification) {
+    const rules = 'Правила питания пользователя: ' + String(foodRules || 'не указаны');
+    let prompt;
+    let parts;
+    if (clarification) {
+      prompt = [
+        'Ты анализируешь еду с фотографии, но на этом шаге изображение повторно не передаётся.',
+        'Используй только это описание увиденного: ' + String(clarification.detectedSummary || ''),
+        'Исходная подсказка пользователя: ' + String(hint || 'нет'),
+        'Вопросы, заданные пользователю: ' + JSON.stringify(clarification.questions || []),
+        'Ответы пользователя на вопросы: ' + JSON.stringify(clarification.answers || []),
+        rules,
+        'Если после ответов ещё остаётся критичная неопределённость, верни need_clarification с кратким обновлённым описанием и 1–3 вопросами. Иначе рассчитай порции и нутриенты для всего блюда или нескольких блюд.',
+        'КБЖУ и клетчатка должны соответствовать всей порции в граммах, а не 100 г. Не выдумывай точный вес, если его нельзя прочитать или вывести из ответов.',
+        'Верни строго JSON без Markdown: {"status":"ready","meals":[{"meal_type":"breakfast","name":"название","grams":число больше 0,"kcal":число,"protein":число,"fat":число,"carbs":число,"fiber":число,"emoji":"🍽️"}]} (meal_type — одно из breakfast, lunch, dinner, snack) или {"status":"need_clarification","detectedSummary":"краткое описание","questions":["вопрос"]}.'
+      ].join('\n\n');
+      parts = [{ text: prompt }];
+    } else {
+      const image = String(photoBase64 || '').replace(/^data:image\/[^;]+;base64,/i, '');
+      if (!image || !/^[A-Za-z0-9+/]+={0,2}$/.test(image)) {
+        throw new Error('Не удалось подготовить фотографию для Gemini. Выберите фото ещё раз.');
+      }
+      prompt = [
+        'Ты — внимательный помощник дневника питания. Определи еду на фотографии и рассчитай КБЖУ каждой порции.',
+        'Если видны кухонные весы, прочитай цифры на дисплее. Учитывай тару, если пользователь указал её в подсказке; если неясно, включён ли вес тарелки, задай уточняющий вопрос, не вычитай тару наугад.',
+        'Если есть критичная неопределённость, влияющая на расчёт (жарили ли на масле и сколько его, состав блюда или соуса, пустой вес тарелки, жирность творога/молока), сначала верни need_clarification с кратким detectedSummary и от 1 до 3 коротких вопросов. Не задавай вопросы о мелочах, не влияющих заметно на оценку.',
+        'Подсказка пользователя: ' + String(hint || 'нет'),
+        rules,
+        'Если всё достаточно понятно, верни status ready. Для каждого блюда укажи тип приёма пищи breakfast, lunch, dinner или snack; если время приёма нельзя определить, используй snack. grams — масса съеденной порции, все КБЖУ и клетчатка — для этой массы, не на 100 г. Если на фото несколько отдельных продуктов, перечисли их отдельными блюдами.',
+        'Не представляй оценку как абсолютно точное измерение. Если вес нельзя прочитать и нельзя разумно оценить, задай вопрос.',
+        'Верни строго JSON без Markdown и дополнительного текста по одной из схем: {"status":"need_clarification","detectedSummary":"Вижу на весах 340 г: гречка и куриное филе","questions":["Вес уже без тарелки?","Курица жарилась с маслом?"]} или {"status":"ready","meals":[{"meal_type":"breakfast","name":"название","grams":число больше 0,"kcal":число,"protein":число,"fat":число,"carbs":число,"fiber":число,"emoji":"🍽️"}]} (meal_type — одно из breakfast, lunch, dinner, snack).'
+      ].join('\n\n');
+      parts = [{ text: prompt }, { inlineData: { mimeType: 'image/jpeg', data: image } }];
+    }
+    const output = await generateParts(key, model, parts);
+    return parsePhotoResult(output);
+  }
+  async function estimateFoodNutrition(key, model, name, brand) {
+    const productName = String(name || '').trim();
+    if (!productName) throw new Error('Сначала укажите название продукта.');
+    const prompt = [
+      'Оцени пищевую ценность продукта на 100 г по его названию. Если это конкретный бренд, используй известные данные только если уверен; иначе дай разумную среднюю оценку для такого типа продукта. Не выдавай оценку за данные с этикетки.',
+      'Название продукта: ' + productName,
+      'Бренд: ' + (String(brand || '').trim() || 'не указан'),
+      'Верни строго JSON без Markdown и пояснений с числовыми неотрицательными значениями: {"kcal100": число, "protein100": число, "fat100": число, "carbs100": число, "fiber100": число}. Значения относятся к 100 г продукта.'
+    ].join('\n\n');
+    const output = await generate(key, model, prompt);
+    let result;
+    try { result = JSON.parse(window.KBJU.Parser.stripMarkdownJson(output)); } catch (_) {
+      throw new Error('Gemini вернул некорректный JSON с пищевой ценностью.');
+    }
+    if (!result || typeof result !== 'object' || Array.isArray(result)) {
+      throw new Error('Ответ Gemini по продукту имеет неверный формат.');
+    }
+    const nutrition = {};
+    ['kcal100', 'protein100', 'fat100', 'carbs100', 'fiber100'].forEach(field => {
+      const value = Number(result[field]);
+      if (result[field] === undefined || result[field] === null || !Number.isFinite(value) || value < 0) {
+        throw new Error('Gemini не вернул корректное значение «' + field + '» на 100 г.');
+      }
+      nutrition[field] = Math.round(value * 10) / 10;
+    });
+    if (nutrition.protein100 > 100 || nutrition.fat100 > 100 ||
+      nutrition.carbs100 > 100 || nutrition.fiber100 > 100 || nutrition.kcal100 > 1000) {
+      throw new Error('Оценка Gemini выглядит неправдоподобно. Проверьте название продукта.');
+    }
+    return nutrition;
   }
   async function evaluateDay(key, model, date, day, foodRules) {
     const meals = (day.meals || []).map(meal => ({
@@ -132,5 +258,5 @@
     };
   }
 
-  window.KBJU.Gemini = { check, evaluateDay, listModels, modelName };
+  window.KBJU.Gemini = { check, evaluateDay, analyzeMealPhoto, estimateFoodNutrition, listModels, modelName };
 })();

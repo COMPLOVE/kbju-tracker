@@ -2,6 +2,67 @@
   window.KBJU = window.KBJU || {};
 
   const LEGACY_HISTORY_KEY = 'kbju_tracker_my_foods_v1';
+  const BUILTIN_FOODS = [
+    ['Гречка, сухая', 343, 13.3, 3.4, 71.5, 10],
+    ['Гречка, варёная', 110, 4.2, 1.1, 21.3, 2.7],
+    ['Рис белый, сухой', 344, 6.7, 0.7, 78.9, 1.3],
+    ['Рис белый, варёный', 130, 2.7, 0.3, 28.2, 0.4],
+    ['Овсяные хлопья, сухие', 366, 12.3, 6.1, 59.5, 8],
+    ['Куриное филе, сырое', 113, 23.6, 1.9, 0, 0, 'курица куриную грудку куриная грудка'],
+    ['Куриное бедро без кожи, сырое', 185, 19.7, 11, 0, 0, 'курица'],
+    ['Яйцо куриное', 157, 12.7, 11.5, 0.7, 0, 'яйца'],
+    ['Яичный белок', 52, 11, 0.2, 0.7, 0],
+    ['Творог 0%', 72, 16, 0, 1.3, 0, 'творожок обезжиренный'],
+    ['Творог 5%', 121, 17.2, 5, 1.8, 0, 'творожок'],
+    ['Творог 9%', 159, 16.7, 9, 2, 0, 'творожок'],
+    ['Молоко 2,5%', 52, 2.8, 2.5, 4.7, 0],
+    ['Кефир 2,5%', 53, 3, 2.5, 4, 0],
+    ['Сметана 15%', 162, 2.6, 15, 3.6, 0],
+    ['Сыр российский', 363, 24.1, 29.5, 0.3, 0],
+    ['Картофель сырой', 77, 2, 0.1, 17, 2.2],
+    ['Капуста белокочанная', 27, 1.8, 0.1, 4.7, 2.5],
+    ['Морковь', 41, 0.9, 0.2, 9.6, 2.8],
+    ['Свёкла', 43, 1.6, 0.2, 9.6, 2.8],
+    ['Тыква', 26, 1, 0.1, 6.5, 0.5],
+    ['Кабачок', 17, 1.2, 0.3, 3.1, 1],
+    ['Кукуруза варёная', 96, 3.4, 1.5, 21, 2.4],
+    ['Зелёный горошек', 81, 5.4, 0.4, 14.5, 5.1],
+    ['Яблоко', 52, 0.3, 0.2, 13.8, 2.4],
+    ['Банан', 89, 1.1, 0.3, 22.8, 2.6],
+    ['Груша', 57, 0.4, 0.1, 15.2, 3.1],
+    ['Хлеб цельнозерновой', 247, 13, 4.2, 41, 7],
+    ['Батон нарезной', 265, 8.4, 3.2, 50.5, 2.7],
+    ['Тофу', 76, 8.1, 4.8, 1.9, 0.3],
+    ['Кетчуп', 112, 1.3, 0.2, 25.8, 1.2],
+    ['Майонез лёгкий', 260, 1, 25, 6, 0],
+    ['Макароны из твёрдых сортов, сухие', 371, 13, 1.5, 74, 3.2],
+    ['Макароны варёные', 158, 5.8, 0.9, 30.9, 1.8],
+    ['Помидор', 18, 0.9, 0.2, 3.9, 1.2],
+    ['Огурец', 15, 0.7, 0.1, 3.6, 0.5],
+    ['Лосось', 208, 20.4, 13.4, 0, 0],
+    ['Тунец консервированный в собственном соку', 116, 25.5, 0.8, 0, 0],
+    ['Говядина постная, сырая', 158, 21, 8, 0, 0],
+    ['Свинина постная, сырая', 242, 27, 14, 0, 0],
+    ['Филе индейки, сырое', 114, 23.7, 1.5, 0, 0],
+    ['Йогурт натуральный 2%', 60, 4.3, 2, 6.2, 0],
+    ['Пшено сухое', 378, 11, 4.2, 73, 8.5],
+    ['Перловая крупа сухая', 352, 9.3, 1.1, 73.7, 7.8],
+    ['Чечевица варёная', 116, 9, 0.4, 20.1, 7.9],
+    ['Апельсин', 47, 0.9, 0.1, 11.8, 2.4],
+    ['Творожный сыр', 342, 6, 34, 4, 0]
+  ].map((row, index) => {
+    const food = canonicalFood({
+      id: 'builtin_ru_' + index,
+      name: row[0],
+      kcal100: row[1],
+      protein100: row[2],
+      fat100: row[3],
+      carbs100: row[4],
+      fiber100: row[5]
+    });
+    food.searchTerms = row[6] || '';
+    return food;
+  });
   let scannerStream = null;
   let scannerFrame = 0;
   let scannerVideo = null;
@@ -9,7 +70,7 @@
   let scannerGeneration = 0;
 
   function normalizeText(value) {
-    return String(value || '').trim().toLocaleLowerCase('ru-RU');
+    return String(value || '').trim().toLocaleLowerCase('ru-RU').replace(/ё/g, 'е');
   }
 
   function stableId(name, brand) {
@@ -169,37 +230,124 @@
     ensure(data);
     const foods = data.myFoods.slice().sort((a, b) => b.lastUsedAt - a.lastUsedAt);
     if (!term) return foods.slice(0, 15);
-    return foods.filter(food =>
-      normalizeText(food.name).includes(term) ||
-      normalizeText(food.brand).includes(term) ||
-      String(food.barcode || '').includes(term)
-    ).slice(0, 15);
+    const matches = food => matchesQuery(term, [
+      food.name, food.brand, food.barcode, food.searchTerms
+    ].join(' '));
+    const localMatches = foods.filter(matches);
+    const localNames = new Set(localMatches.map(food => normalizeText(food.name)));
+    const builtinMatches = BUILTIN_FOODS.filter(food =>
+      matches(food) && !localNames.has(normalizeText(food.name))
+    );
+    return localMatches.concat(builtinMatches).slice(0, 30);
   }
 
-  async function remoteSearch(query) {
+  function searchTokens(value) {
+    return normalizeText(value).replace(/[^\p{L}\p{N}]+/gu, ' ').trim().split(/\s+/).filter(Boolean)
+      .map(token => token.replace(/(иями|ями|ами|ого|его|ыми|ими|ый|ий|ая|яя|ое|ее|ые|ие|ую|юю|ом|ем|ам|ям|ах|ях|ов|ев|ей|а|я|ы|и|е|у|ю)$/u, ''))
+      .filter(token => token.length > 1);
+  }
+
+  function matchesQuery(query, text) {
+    const term = normalizeText(query);
+    const normalizedText = normalizeText(text);
+    if (!term) return false;
+    if (normalizedText.includes(term)) return true;
+    const queryWords = searchTokens(term);
+    const textWords = searchTokens(normalizedText);
+    return queryWords.length > 0 && queryWords.every(word =>
+      textWords.some(candidate => candidate.startsWith(word) || word.startsWith(candidate))
+    );
+  }
+
+  function dedupeProducts(products) {
+    const unique = [];
+    const identities = new Set();
+    products.forEach(product => {
+      const barcode = String(product.barcode || '').trim();
+      const identity = barcode ? 'barcode:' + barcode : 'name:' + normalizeText(product.name);
+      if (!product.name || identities.has(identity)) return;
+      identities.add(identity);
+      unique.push(product);
+    });
+    return unique;
+  }
+
+  async function remoteSearchHost(query, host) {
     const url = 'https://ru.openfoodfacts.org/cgi/search.pl?search_terms=' +
       encodeURIComponent(query) + '&search_simple=1&action=process&json=1&page_size=15';
+    const requestUrl = url.replace('ru.openfoodfacts.org', host);
     let response;
-    try { response = await fetch(url); } catch (error) {
-      throw new Error('Нет соединения с Open Food Facts. Локальная история продуктов доступна офлайн.');
+    try { response = await fetch(requestUrl); } catch (error) {
+      throw new Error('Нет соединения с ' + host + '.');
     }
-    if (!response.ok) throw new Error('Общая база продуктов временно недоступна (' + response.status + ').');
+    if (!response.ok) throw new Error(host + ' временно недоступен (' + response.status + ').');
     let payload;
     try { payload = await response.json(); } catch (error) {
-      throw new Error('Общая база продуктов вернула некорректный ответ.');
+      throw new Error(host + ' вернул некорректный ответ.');
     }
     return (Array.isArray(payload.products) ? payload.products : [])
       .map(normalizeProduct).filter(product => product.name);
+  }
+
+  async function remoteSearch(query) {
+    let russianProducts = [];
+    let russianError = null;
+    try {
+      russianProducts = await remoteSearchHost(query, 'ru.openfoodfacts.org');
+    } catch (error) {
+      russianError = error;
+    }
+    if (russianProducts.length >= 5) return { products: dedupeProducts(russianProducts), error: '' };
+    try {
+      const worldProducts = await remoteSearchHost(query, 'world.openfoodfacts.org');
+      return {
+        products: dedupeProducts(russianProducts.concat(worldProducts)),
+        error: ''
+      };
+    } catch (error) {
+      if (russianProducts.length) {
+        return {
+          products: dedupeProducts(russianProducts),
+          error: 'Международная база не ответила; показаны результаты российской базы.'
+        };
+      }
+      if (russianError) {
+        throw new Error('Не удалось подключиться к базам Open Food Facts. Локальная история и мини-база доступны офлайн.');
+      }
+      throw new Error(error.message || 'Общая база продуктов временно недоступна.');
+    }
   }
 
   async function search(query, data) {
     const term = String(query || '').trim();
     const localTask = Promise.resolve().then(() => localSearch(term, data));
     if (!term) return { local: await localTask, remote: [], error: '' };
-    const remoteTask = remoteSearch(term).then(products => ({ products, error: '' }))
-      .catch(error => ({ products: [], error: error.message || 'Не удалось выполнить поиск в общей базе.' }));
+    const remoteTask = remoteSearch(term).catch(error => ({
+      products: [], error: error.message || 'Не удалось выполнить поиск в общей базе.'
+    }));
     const results = await Promise.all([localTask, remoteTask]);
-    return { local: results[0], remote: results[1].products, error: results[1].error };
+    const remoteProducts = dedupeProducts(results[1].products).filter(product =>
+      !results[0].some(local => normalizeText(local.name) === normalizeText(product.name) ||
+        (local.barcode && local.barcode === product.barcode))
+    );
+    return { local: results[0], remote: remoteProducts, error: results[1].error };
+  }
+
+  async function fetchBarcodeProduct(host, code) {
+    let response;
+    try {
+      response = await fetch('https://' + host + '/api/v0/product/' + encodeURIComponent(code) + '.json');
+    } catch (error) {
+      throw new Error('Нет соединения с ' + host + '.');
+    }
+    if (!response.ok) throw new Error(host + ' временно недоступен (' + response.status + ').');
+    let payload;
+    try { payload = await response.json(); } catch (error) {
+      throw new Error(host + ' вернул некорректный ответ.');
+    }
+    if (!payload || payload.status !== 1 || !payload.product) return null;
+    const product = normalizeProduct(Object.assign({}, payload.product, { code }));
+    return product.name ? product : null;
   }
 
   async function findByBarcode(barcode, data) {
@@ -208,21 +356,17 @@
     ensure(data);
     const local = data.myFoods.find(food => String(food.barcode || '') === code);
     if (local) return { product: local, notFound: false };
-    let response;
-    try {
-      response = await fetch('https://world.openfoodfacts.org/api/v0/product/' + encodeURIComponent(code) + '.json');
-    } catch (error) {
-      throw new Error('Нет соединения с базой Open Food Facts. Можно ввести продукт вручную.');
+    const errors = [];
+    for (const host of ['ru.openfoodfacts.org', 'world.openfoodfacts.org']) {
+      try {
+        const product = await fetchBarcodeProduct(host, code);
+        if (product) return { product, notFound: false };
+      } catch (error) {
+        errors.push(error.message);
+      }
     }
-    if (!response.ok) throw new Error('Не удалось связаться с базой Open Food Facts (' + response.status + ').');
-    let payload;
-    try { payload = await response.json(); } catch (error) {
-      throw new Error('База штрихкодов вернула некорректный ответ.');
-    }
-    if (!payload || payload.status !== 1 || !payload.product) return { product: null, notFound: true };
-    const product = normalizeProduct(Object.assign({}, payload.product, { code }));
-    if (!product.name) return { product: null, notFound: true };
-    return { product, notFound: false };
+    if (errors.length) throw new Error(errors.join(' ') + ' Можно ввести продукт вручную.');
+    return { product: null, notFound: true };
   }
 
   function remember(product, data) {

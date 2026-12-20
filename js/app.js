@@ -11,6 +11,7 @@
   var recapAnchor = new Date();
   var weightEditingId = null;
   var foodStoreWarning = '';
+  var photoRecognition = null;
   var syncStatus = localStorage.getItem('kbju_tracker_sync_status') || 'Синхронизация ещё не выполнялась.';
   var geminiStatus = localStorage.getItem('kbju_gemini_status') || '';
   const slots = [
@@ -404,6 +405,7 @@
           <button class="btn primary" id="openJson">Вставить из чата</button>
           <button class="btn" id="openFoodSearch">+ Добавить из базы / Сканер</button>
           <button class="btn" id="addManual">+ Руками</button>
+          <button class="btn" id="openPhotoRecognition">📸 По фото</button>
           <button class="btn" id="openSimulator">Симулятор</button>
         </div>
         ${slots.map(slot => renderSlot(slot, day)).join('')}
@@ -621,6 +623,7 @@
     document.getElementById('openJson').addEventListener('click', openJsonModal);
     document.getElementById('openFoodSearch').addEventListener('click', openFoodSearch);
     document.getElementById('addManual').addEventListener('click', () => openManualModal());
+    document.getElementById('openPhotoRecognition').addEventListener('click', openMealPhotoModal);
     document.getElementById('openSimulator').addEventListener('click', openSimulator);
     document.getElementById('evaluateGemini').addEventListener('click', evaluateDayWithGemini);
     bindQuestButtons();
@@ -661,6 +664,285 @@
     const draft = document.getElementById('draft');
     draft.addEventListener('input', () => { Storage.ensureDay(data, window.KBJU.selectedDate).draft = draft.value; Storage.save(data); });
     document.getElementById('copyDraft').addEventListener('click', copyDraft);
+  }
+
+  function compressMealPhoto(file) {
+    return new Promise((resolve, reject) => {
+      if (!file || !/^image\//i.test(file.type || '')) {
+        reject(new Error('Выберите файл изображения.'));
+        return;
+      }
+      const imageUrl = URL.createObjectURL(file);
+      const image = new Image();
+      image.onload = () => {
+        URL.revokeObjectURL(imageUrl);
+        const width = image.naturalWidth;
+        const height = image.naturalHeight;
+        if (!width || !height) {
+          reject(new Error('Не удалось прочитать размеры фотографии.'));
+          return;
+        }
+        const scale = Math.min(1, 900 / Math.max(width, height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(width * scale));
+        canvas.height = Math.max(1, Math.round(height * scale));
+        const context = canvas.getContext('2d');
+        if (!context) {
+          reject(new Error('Браузер не смог подготовить фотографию.'));
+          return;
+        }
+        context.drawImage(image, 0, 0, canvas.width, canvas.height);
+        const finish = blob => {
+          if (!blob) {
+            reject(new Error('Не удалось сжать фотографию.'));
+            return;
+          }
+          const reader = new FileReader();
+          reader.onload = () => {
+            const dataUrl = String(reader.result || '');
+            const base64 = dataUrl.split(',')[1] || '';
+            if (!base64) {
+              reject(new Error('Не удалось подготовить фотографию для Gemini.'));
+              return;
+            }
+            resolve({ dataUrl, base64, width: canvas.width, height: canvas.height });
+          };
+          reader.onerror = () => reject(new Error('Не удалось прочитать сжатую фотографию.'));
+          reader.readAsDataURL(blob);
+        };
+        if (typeof canvas.toBlob === 'function') canvas.toBlob(finish, 'image/jpeg', 0.75);
+        else {
+          try {
+            const dataUrl = canvas.toDataURL('image/jpeg', 0.75);
+            const base64 = dataUrl.split(',')[1] || '';
+            if (!base64) throw new Error();
+            resolve({ dataUrl, base64, width: canvas.width, height: canvas.height });
+          } catch (_) {
+            reject(new Error('Не удалось сжать фотографию.'));
+          }
+        }
+      };
+      image.onerror = () => {
+        URL.revokeObjectURL(imageUrl);
+        reject(new Error('Не удалось открыть выбранное изображение.'));
+      };
+      image.src = imageUrl;
+    });
+  }
+
+  function openMealPhotoModal() {
+    let photoBase64 = '';
+    let photoDataUrl = '';
+    let photoWidth = 0;
+    let photoHeight = 0;
+    let photoHint = '';
+    let busy = false;
+    const renderPhotoForm = errorMessage => {
+      const hasKey = Boolean(data.settings.geminiApiKey);
+      openModal('Распознать еду по фото', `
+        <div class="photo-recognition">
+          <label class="photo-pick">
+            <span>📸 Сфоткать / Выбрать фото</span>
+            <input id="mealPhotoFile" type="file" accept="image/*" capture="environment">
+          </label>
+          <div class="photo-thumbnail-wrap" id="photoThumbnailWrap" ${photoDataUrl ? '' : 'hidden'}>
+            <img id="photoThumbnail" class="photo-thumbnail" alt="Предпросмотр сжатой фотографии" ${photoDataUrl ? `src="${esc(photoDataUrl)}"` : ''}>
+            ${photoDataUrl ? `<small>Сжато до ${photoWidth} × ${photoHeight} пикселей · JPEG</small>` : ''}
+          </div>
+          <label class="photo-hint"><span>Подсказка (необязательно)</span>
+            <textarea id="mealPhotoHint" rows="3" placeholder="Например: вес тары 250 г или состав">${esc(photoHint)}</textarea>
+          </label>
+          <p class="photo-status" id="photoStatus" role="status">${esc(errorMessage || (!hasKey ? 'Сначала добавьте API-ключ Gemini в настройках.' : photoDataUrl ? 'Фото сжато и готово к анализу.' : 'Фото будет сжато на устройстве перед отправкой в Gemini.'))}</p>
+          ${!hasKey ? '<button class="btn" type="button" id="photoOpenSettings">Открыть настройки Gemini</button>' : ''}
+          <div class="modal-actions">
+            <button class="btn" type="button" id="photoCancel">Отмена</button>
+            <button class="btn primary" type="button" id="photoAnalyze" ${photoBase64 && hasKey && !busy ? '' : 'disabled'}>Распознать еду</button>
+          </div>
+        </div>
+      `, true);
+      document.getElementById('photoCancel').addEventListener('click', closeModal);
+      const settingsButton = document.getElementById('photoOpenSettings');
+      if (settingsButton) settingsButton.addEventListener('click', () => {
+        closeModal();
+        tab = 'settings';
+        render();
+      });
+      document.getElementById('mealPhotoFile').addEventListener('change', async event => {
+        const file = event.target.files && event.target.files[0];
+        if (!file) return;
+        photoBase64 = '';
+        photoDataUrl = '';
+        photoWidth = 0;
+        photoHeight = 0;
+        renderPhotoForm('Сжимаем фотографию на устройстве…');
+        try {
+          const compressed = await compressMealPhoto(file);
+          photoBase64 = compressed.base64;
+          photoDataUrl = compressed.dataUrl;
+          photoWidth = compressed.width;
+          photoHeight = compressed.height;
+          renderPhotoForm();
+        } catch (error) {
+          renderPhotoForm(error.message || 'Не удалось подготовить фотографию.');
+        }
+      });
+      document.getElementById('mealPhotoHint').addEventListener('input', event => {
+        photoHint = event.target.value;
+      });
+      document.getElementById('photoAnalyze').addEventListener('click', async () => {
+        if (!photoBase64) {
+          document.getElementById('photoStatus').textContent = 'Сначала сфотографируйте или выберите изображение.';
+          return;
+        }
+        if (!data.settings.geminiApiKey) {
+          document.getElementById('photoStatus').textContent = 'Добавьте API-ключ Gemini в настройках.';
+          return;
+        }
+        photoHint = document.getElementById('mealPhotoHint').value;
+        busy = true;
+        const button = document.getElementById('photoAnalyze');
+        button.disabled = true;
+        button.textContent = 'Анализируем фото…';
+        document.getElementById('photoStatus').textContent = 'Отправляем сжатое фото в Gemini…';
+        try {
+          const result = await window.KBJU.Gemini.analyzeMealPhoto(
+            data.settings.geminiApiKey, data.settings.geminiModel, photoBase64,
+            photoHint, data.settings.foodRules, null
+          );
+          if (!document.getElementById('photoAnalyze')) return;
+          if (result.status === 'need_clarification') renderPhotoClarification(result, [], '', photoHint);
+          else openPhotoMealPreview(result);
+        } catch (error) {
+          if (!document.getElementById('photoAnalyze')) return;
+          busy = false;
+          renderPhotoForm(error.message || 'Не удалось разобрать фотографию.');
+        }
+      });
+    };
+    renderPhotoForm();
+  }
+
+  function renderPhotoClarification(clarification, answerHistory, statusMessage, photoHint) {
+    openModal('Уточни пару деталей', `
+      <div class="photo-clarification">
+        <section class="photo-detected-summary">
+          <strong>Что распознано</strong>
+          <p>${esc(clarification.detectedSummary)}</p>
+        </section>
+        <h3>Вопросы Gemini</h3>
+        <ol class="photo-questions">${clarification.questions.map(question => `<li>${esc(question)}</li>`).join('')}</ol>
+        <label class="photo-hint"><span>Твои ответы</span>
+          <textarea id="photoAnswers" rows="4" placeholder="Ответь по порядку, например: 1) вес без тарелки; 2) курица запекалась без масла">${esc('')}</textarea>
+        </label>
+        <div class="photo-voice-row">
+          <button class="btn photo-mic" type="button" id="photoMic" aria-label="Надиктовать ответ" title="Надиктовать ответ">🎙️</button>
+          <span>Можно надиктовать ответ голосом</span>
+        </div>
+        <p class="photo-status" id="photoClarificationStatus" role="status">${esc(statusMessage || '')}</p>
+        <div class="modal-actions">
+          <button class="btn" type="button" id="photoClarificationCancel">Отмена</button>
+          <button class="btn primary" type="button" id="photoGetCalculation">Получить точный расчёт</button>
+        </div>
+      </div>
+    `, true);
+    const textarea = document.getElementById('photoAnswers');
+    const status = document.getElementById('photoClarificationStatus');
+    document.getElementById('photoClarificationCancel').addEventListener('click', closeModal);
+    document.getElementById('photoMic').addEventListener('click', () => startPhotoVoiceInput(textarea, status));
+    document.getElementById('photoGetCalculation').addEventListener('click', async event => {
+      const answer = textarea.value.trim();
+      if (!answer) {
+        status.textContent = 'Ответьте на вопросы или уточните, чего именно не удалось определить.';
+        return;
+      }
+      if (!data.settings.geminiApiKey) {
+        status.textContent = 'Добавьте API-ключ Gemini в настройках.';
+        return;
+      }
+      const history = answerHistory.concat([{
+        questions: clarification.questions.slice(),
+        answers: answer
+      }]);
+      const button = event.currentTarget;
+      button.disabled = true;
+      button.textContent = 'Считаем…';
+      status.textContent = 'Передаём ответы Gemini без повторной отправки фотографии…';
+      try {
+        const result = await window.KBJU.Gemini.analyzeMealPhoto(
+          data.settings.geminiApiKey, data.settings.geminiModel, null,
+          photoHint, data.settings.foodRules, {
+            detectedSummary: clarification.detectedSummary,
+            questions: clarification.questions,
+            answers: history
+          }
+        );
+        if (document.getElementById('photoGetCalculation') !== button) return;
+        if (result.status === 'need_clarification') renderPhotoClarification(result, history, '', photoHint);
+        else openPhotoMealPreview(result);
+      } catch (error) {
+        if (document.getElementById('photoGetCalculation') !== button) return;
+        button.disabled = false;
+        button.textContent = 'Получить точный расчёт';
+        status.textContent = error.message || 'Не удалось получить расчёт. Проверьте ответ и попробуйте ещё раз.';
+      }
+    });
+  }
+
+  function startPhotoVoiceInput(textarea, status) {
+    const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!Recognition) {
+      status.textContent = 'Голосовой ввод недоступен в этом браузере. Введите ответ текстом.';
+      return;
+    }
+    if (photoRecognition) {
+      try { photoRecognition.stop(); } catch (_) {}
+      photoRecognition = null;
+    }
+    let recognition;
+    try { recognition = new Recognition(); } catch (error) {
+      status.textContent = 'Не удалось включить голосовой ввод. Введите ответ текстом.';
+      return;
+    }
+    photoRecognition = recognition;
+    recognition.lang = 'ru-RU';
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+    recognition.onstart = () => { status.textContent = 'Слушаю…'; };
+    recognition.onresult = event => {
+      const transcript = event.results && event.results[0] && event.results[0][0]
+        ? String(event.results[0][0].transcript || '').trim() : '';
+      if (transcript) {
+        textarea.value = textarea.value.trim()
+          ? textarea.value.trim() + '\n' + transcript : transcript;
+        status.textContent = 'Голосовой ответ добавлен.';
+      }
+    };
+    recognition.onerror = event => {
+      status.textContent = event.error === 'not-allowed'
+        ? 'Нет доступа к микрофону. Разрешите его в браузере или введите ответ текстом.'
+        : 'Не удалось распознать речь. Попробуйте ещё раз или введите ответ текстом.';
+    };
+    recognition.onend = () => {
+      if (photoRecognition === recognition) photoRecognition = null;
+    };
+    try { recognition.start(); } catch (error) {
+      photoRecognition = null;
+      status.textContent = 'Не удалось начать запись. Введите ответ текстом.';
+    }
+  }
+
+  function openPhotoMealPreview(result) {
+    const payload = {
+      mode: 'meal',
+      date: window.KBJU.selectedDate,
+      aiVolumeScore: null,
+      aiVerdict: '',
+      meals: result.meals.map(meal => Object.assign({}, meal, {
+        slot: meal.meal_type,
+        tags: []
+      }))
+    };
+    openPreview(window.KBJU.Parser.parse(JSON.stringify(payload)), 'Сохранить в день');
   }
 
   async function evaluateDayWithGemini() {
@@ -725,7 +1007,8 @@
           <label><span>Поиск продукта</span><input id="foodQuery" type="search" placeholder="Например, овсяные хлопья"></label>
           <button class="btn primary" type="submit">Найти продукты</button>
         </form>
-        <p id="foodSearchStatus" class="food-search-status" aria-live="polite">Поиск в общей базе требует подключения к интернету.</p>
+        <p class="muted-caption">Сначала показываем «Мои продукты» и справочную мини-базу; значения конкретных марок могут отличаться.</p>
+        <p id="foodSearchStatus" class="food-search-status" aria-live="polite">Онлайн-поиск требует подключения к интернету.</p>
         <div id="foodSearchResults" class="food-search-results"></div>
         <div class="barcode-search card">
           <h3>Поиск по штрихкоду</h3>
@@ -763,8 +1046,30 @@
     const renderResults = () => {
       const container = document.getElementById('foodSearchResults');
       if (!container) return;
-      container.innerHTML = renderList('Мои продукты', localProducts, 'local') +
-        renderList('Общая база Open Food Facts', remoteProducts, 'remote');
+      const query = document.getElementById('foodQuery').value.trim();
+      container.innerHTML = renderList('Локальные продукты и мини-база', localProducts, 'local') +
+        renderList('Open Food Facts (Россия и международная база)', remoteProducts, 'remote') +
+        (query && !remoteProducts.length
+          ? `<div class="food-gemini-fallback"><button class="btn" type="button" id="estimateFoodSearch">Оценить «${esc(query)}» через Gemini</button></div>`
+          : '');
+    };
+    const estimateProduct = async (name, brand) => {
+      const status = document.getElementById('foodSearchStatus');
+      if (!data.settings.geminiApiKey) {
+        if (status) status.textContent = 'Чтобы оценить продукт, добавьте API-ключ Gemini в настройках.';
+        return;
+      }
+      if (status) status.textContent = 'Gemini оценивает пищевую ценность…';
+      try {
+        const nutrition = await window.KBJU.Gemini.estimateFoodNutrition(
+          data.settings.geminiApiKey, data.settings.geminiModel, name, brand
+        );
+        if (!document.getElementById('foodSearchStatus')) return;
+        openFoodEntryForm(Object.assign({ name, brand: brand || '', barcode: '' }, nutrition),
+          'КБЖУ рассчитаны Gemini приблизительно. Проверьте значения по упаковке, если она доступна.');
+      } catch (error) {
+        if (status) status.textContent = error.message || 'Не удалось оценить продукт через Gemini.';
+      }
     };
     const searchProducts = async query => {
       const status = document.getElementById('foodSearchStatus');
@@ -779,7 +1084,7 @@
         status.textContent = result.error
           ? result.error + ' Локальная история также показана ниже.'
           : (String(query || '').trim()
-            ? 'В «Моих продуктах»: ' + localProducts.length + ', в общей базе: ' + remoteProducts.length + '.'
+            ? 'Локальных совпадений: ' + localProducts.length + ', в Open Food Facts: ' + remoteProducts.length + '.'
             : 'Показаны последние продукты из локальной истории.');
       } catch (error) {
         status.textContent = error.message || 'Не удалось прочитать локальную историю продуктов.';
@@ -831,6 +1136,12 @@
     };
     document.getElementById('foodQuickResults').addEventListener('click', handleProductAction);
     document.getElementById('foodSearchResults').addEventListener('click', handleProductAction);
+    document.getElementById('foodSearchResults').addEventListener('click', event => {
+      const button = event.target.closest('#estimateFoodSearch');
+      if (!button) return;
+      event.preventDefault();
+      estimateProduct(document.getElementById('foodQuery').value.trim(), '');
+    });
     document.getElementById('foodSearchForm').addEventListener('submit', event => {
       event.preventDefault();
       searchProducts(document.getElementById('foodQuery').value);
@@ -1022,6 +1333,10 @@
         <label><span>Жиры, г / 100 г</span><input name="fat" type="number" min="0" step="0.1" required value="${esc(value100('fat'))}"></label>
         <label><span>Углеводы, г / 100 г</span><input name="carbs" type="number" min="0" step="0.1" required value="${esc(value100('carbs'))}"></label>
         <label><span>Клетчатка, г / 100 г</span><input name="fiber" type="number" min="0" step="0.1" required value="${esc(value100('fiber'))}"></label>
+        <div class="wide-field food-gemini-estimate">
+          <button class="btn" type="button" id="estimateFoodEntry">Подсказать КБЖУ по названию (Gemini)</button>
+          <small id="foodEntryEstimateStatus" aria-live="polite"></small>
+        </div>
         <label><span>Вес порции, г</span><input name="grams" type="number" min="0.1" step="0.1" required value="100"></label>
         <label><span>Приём пищи</span><select name="slot">${slots.map(slot => `<option value="${slot.id}">${slot.name}</option>`).join('')}</select></label>
     `;
@@ -1063,6 +1378,38 @@
       });
       form.elements.grams.addEventListener('input', updateServingPreview);
       updateServingPreview();
+    }
+    if (!quickMode && !barcodeLocked) {
+      document.getElementById('estimateFoodEntry').addEventListener('click', async event => {
+        const button = event.currentTarget;
+        const status = document.getElementById('foodEntryEstimateStatus');
+        const name = String(form.elements.namedItem('name').value || '').trim();
+        const brand = String(form.elements.namedItem('brand').value || '').trim();
+        if (!name) {
+          status.textContent = 'Сначала введите название продукта.';
+          return;
+        }
+        if (!data.settings.geminiApiKey) {
+          status.textContent = 'Добавьте API-ключ Gemini в настройках.';
+          return;
+        }
+        button.disabled = true;
+        status.textContent = 'Gemini оценивает значения на 100 г…';
+        try {
+          const nutrition = await window.KBJU.Gemini.estimateFoodNutrition(
+            data.settings.geminiApiKey, data.settings.geminiModel, name, brand
+          );
+          if (!document.getElementById('foodEntryForm')) return;
+          ['kcal', 'protein', 'fat', 'carbs', 'fiber'].forEach(field => {
+            form.elements.namedItem(field).value = nutrition[field + '100'];
+          });
+          status.textContent = 'Заполнено приблизительными значениями Gemini. Сверьте их с упаковкой.';
+        } catch (error) {
+          status.textContent = error.message || 'Не удалось оценить пищевую ценность.';
+        } finally {
+          button.disabled = false;
+        }
+      });
     }
     form.addEventListener('submit', event => {
       event.preventDefault();
@@ -1270,6 +1617,10 @@
   }
   function closeModal() {
     if (window.KBJU.FoodSearch) window.KBJU.FoodSearch.stopScanner();
+    if (photoRecognition) {
+      try { photoRecognition.stop(); } catch (_) {}
+      photoRecognition = null;
+    }
     const modal = document.getElementById('modalOverlay');
     if (modal) modal.remove();
   }
@@ -1310,7 +1661,7 @@
     });
   }
 
-  function openPreview(parsed) {
+  function openPreview(parsed, saveLabel) {
     openModal('Предпросмотр импорта', '', true);
     const body = document.querySelector('.modal-body');
     body.innerHTML = `
@@ -1321,7 +1672,7 @@
       </div>
       <label class="verdict-field"><span>Вердикт Gemini</span><textarea id="previewVerdict" rows="3">${esc(parsed.aiVerdict)}</textarea></label>
       <div class="preview-list" id="previewList">${previewListHtml(parsed.meals)}</div>
-      <div class="modal-actions"><button class="btn" id="previewCancel">Отмена</button><button class="btn primary" id="previewSave">Сохранить</button></div>`;
+      <div class="modal-actions"><button class="btn" id="previewCancel">Отмена</button><button class="btn primary" id="previewSave">${esc(saveLabel || 'Сохранить')}</button></div>`;
     body.querySelector('#previewList').addEventListener('click', event => {
       const button = event.target.closest('[data-preview-remove]');
       if (!button) return;
