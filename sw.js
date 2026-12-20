@@ -1,4 +1,4 @@
-const CACHE = 'kbju-tracker-v4';
+const CACHE = 'kbju-tracker-v7';
 const ASSETS = [
   './',
   './index.html',
@@ -16,6 +16,7 @@ const ASSETS = [
   './js/recaps.js',
   './js/quests.js',
   './js/gemini.js',
+  './js/foodsearch.js',
   './js/app.js'
 ];
 
@@ -30,6 +31,7 @@ self.addEventListener('activate', event => {
 });
 self.addEventListener('fetch', event => {
   if (event.request.method !== 'GET') return;
+  if (new URL(event.request.url).origin !== self.location.origin) return;
   event.respondWith(
     caches.match(event.request).then(cached => cached || fetch(event.request).then(response => {
       if (response && response.ok && new URL(event.request.url).origin === self.location.origin) {

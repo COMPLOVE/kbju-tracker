@@ -18,7 +18,7 @@
         foodRules: DEFAULT_FOOD_RULES,
         geminiApiKey: '', geminiModel: 'gemini-2.5-flash', githubToken: '', githubGistId: ''
       },
-      days: {}, weights: [], quests: { mode: 'weekly', active: null, streak: 0, history: [] },
+      days: {}, weights: [], quests: { mode: 'daily', active: null, streak: 0, history: [], days: {} },
       medals: [], recaps: { weeks: {}, months: {}, years: {} }
     };
   }

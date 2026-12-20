@@ -61,7 +61,7 @@
   }
 
   function render() {
-    if (window.KBJU.Quests.update(data, data.settings.goals)) Storage.save(data);
+    if (window.KBJU.Quests.update(data, data.settings.goals, window.KBJU.selectedDate)) Storage.save(data);
     const day = Storage.ensureDay(data, window.KBJU.selectedDate);
     document.getElementById('app').innerHTML = `
       <header class="topbar">
@@ -391,6 +391,7 @@
       <section class="left-column">
         <div class="action-row">
           <button class="btn primary" id="openJson">Вставить из чата</button>
+          <button class="btn" id="openFoodSearch">+ Добавить из базы / Сканер</button>
           <button class="btn" id="addManual">+ Руками</button>
           <button class="btn" id="openSimulator">Симулятор</button>
         </div>
@@ -406,7 +407,7 @@
         ${renderNutrients(day)}
         ${renderAdvisor(day)}
         ${renderAntiSlump(day, evaluation)}
-        ${window.KBJU.Quests.renderWidget(data)}
+        ${window.KBJU.Quests.renderWidget(data, window.KBJU.selectedDate)}
         ${renderDensity(evaluation)}
         ${renderSatiety(day)}
         ${renderBadge(day)}
@@ -597,10 +598,11 @@
 
   function bindDay() {
     document.getElementById('openJson').addEventListener('click', openJsonModal);
+    document.getElementById('openFoodSearch').addEventListener('click', openFoodSearch);
     document.getElementById('addManual').addEventListener('click', () => openManualModal());
     document.getElementById('openSimulator').addEventListener('click', openSimulator);
     document.getElementById('evaluateGemini').addEventListener('click', evaluateDayWithGemini);
-    bindQuestStartButtons();
+    bindQuestButtons();
     document.querySelectorAll('[data-edit]').forEach(btn => btn.addEventListener('click', () => {
       const day = Storage.ensureDay(data, window.KBJU.selectedDate);
       const meal = day.meals.find(item => item.id === btn.dataset.edit);
@@ -658,13 +660,227 @@
     }
   }
 
-  function bindQuestStartButtons() {
-    document.querySelectorAll('[data-start-quest]').forEach(button => button.addEventListener('click', () => {
-      window.KBJU.Quests.takeWeekly(data, data.settings.goals);
-      Storage.save(data);
-      render();
-      showToast('Недельный квест начат');
+  function bindQuestButtons() {
+    document.querySelectorAll('[data-reroll-quest]').forEach(button => button.addEventListener('click', () => {
+      if (window.KBJU.Quests.rerollDaily(data, data.settings.goals, window.KBJU.selectedDate)) {
+        Storage.save(data);
+        render();
+        showToast('Квест дня обновлён');
+      }
     }));
+  }
+
+  function openFoodSearch() {
+    let localProducts = [];
+    let remoteProducts = [];
+    openModal('Добавить из базы / Сканер', `
+      <form id="foodSearchForm" class="food-search-form">
+        <label><span>Поиск продукта</span><input id="foodQuery" type="search" placeholder="Например, овсяные хлопья"></label>
+        <button class="btn primary" type="submit">Найти продукты</button>
+      </form>
+      <p id="foodSearchStatus" class="food-search-status" aria-live="polite"></p>
+      <div id="foodSearchResults" class="food-search-results"></div>
+      <div class="barcode-search card">
+        <h3>Поиск по штрихкоду</h3>
+        <div class="barcode-search-row"><input id="foodBarcode" inputmode="numeric" autocomplete="off" placeholder="Введите цифры штрихкода">
+          <button class="btn" type="button" id="lookupBarcode">Найти</button>
+          <button class="btn" type="button" id="startBarcodeScanner">Сканировать штрихкод</button></div>
+        <video id="barcodeVideo" class="barcode-video" playsinline muted hidden></video>
+        <p class="muted-caption">Поиск в общей базе требует подключения к интернету. Камера доступна по HTTPS; при необходимости введите штрихкод вручную.</p>
+      </div>
+    `, true);
+
+    const renderList = (title, items, source) => '<section class="food-results-group"><h3>' + esc(title) + '</h3>' +
+      (items.length ? items.map((product, index) => `<article class="food-result">
+        <div class="food-result-info"><strong>${esc(product.name)}</strong>
+          ${product.brand ? `<span class="food-brand">${esc(product.brand)}</span>` : ''}
+          <small>${foodNutritionText(product)} на 100 г</small></div>
+        <button class="btn" type="button" data-food-source="${source}" data-food-index="${index}">Добавить</button>
+      </article>`).join('') : '<p class="empty-slot">Ничего не найдено</p>') + '</section>';
+    const renderResults = () => {
+      const container = document.getElementById('foodSearchResults');
+      if (!container) return;
+      container.innerHTML = renderList('Мои продукты', localProducts, 'local') +
+        renderList('Общая база Open Food Facts', remoteProducts, 'remote');
+    };
+    const searchProducts = async query => {
+      const status = document.getElementById('foodSearchStatus');
+      if (!status) return;
+      status.textContent = 'Ищем в локальной истории и общей базе…';
+      try {
+        const result = await window.KBJU.FoodSearch.search(query);
+        if (!document.getElementById('foodSearchStatus')) return;
+        localProducts = result.local;
+        remoteProducts = result.remote;
+        renderResults();
+        status.textContent = result.error
+          ? result.error + ' Локальная история также показана ниже.'
+          : (String(query || '').trim()
+            ? 'В «Моих продуктах»: ' + localProducts.length + ', в общей базе: ' + remoteProducts.length + '.'
+            : 'Показаны последние продукты из локальной истории.');
+      } catch (error) {
+        status.textContent = error.message || 'Не удалось прочитать локальную историю продуктов.';
+        localProducts = [];
+        remoteProducts = [];
+        renderResults();
+      }
+    };
+    document.getElementById('foodSearchResults').addEventListener('click', event => {
+      const button = event.target.closest('[data-food-index]');
+      if (!button) return;
+      const products = button.dataset.foodSource === 'local' ? localProducts : remoteProducts;
+      const product = products[Number(button.dataset.foodIndex)];
+      if (product) openFoodEntryForm(product, '');
+    });
+    document.getElementById('foodSearchForm').addEventListener('submit', event => {
+      event.preventDefault();
+      searchProducts(document.getElementById('foodQuery').value);
+    });
+    const lookupBarcode = async barcode => {
+      const status = document.getElementById('foodSearchStatus');
+      const code = String(barcode || '').trim();
+      if (!/^\d{6,20}$/.test(code)) {
+        if (status) status.textContent = 'Введите штрихкод из 6–20 цифр.';
+        return;
+      }
+      if (status) status.textContent = 'Ищем товар по штрихкоду…';
+      try {
+        const result = await window.KBJU.FoodSearch.findByBarcode(code);
+        if (!document.getElementById('foodSearchStatus')) return;
+        if (result.product) {
+          openFoodEntryForm(result.product, '');
+        } else {
+          openFoodEntryForm(
+            { barcode: code, name: '', brand: '', kcal: '', protein: '', fat: '', carbs: '', fiber: '' },
+            'Товар не найден в базе. Введите название и КБЖУ вручную — продукт сохранится в «Мои продукты» под этим штрихкодом.'
+          );
+        }
+      } catch (error) {
+        if (!document.getElementById('foodSearchStatus')) return;
+        openFoodEntryForm(
+          { barcode: code, name: '', brand: '', kcal: '', protein: '', fat: '', carbs: '', fiber: '' },
+          (error.message || 'Не удалось выполнить поиск по штрихкоду.') + ' Можно заполнить КБЖУ вручную и сохранить продукт локально.'
+        );
+      }
+    };
+    document.getElementById('lookupBarcode').addEventListener('click', () => {
+      lookupBarcode(document.getElementById('foodBarcode').value);
+    });
+    document.getElementById('foodBarcode').addEventListener('keydown', event => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        lookupBarcode(event.currentTarget.value);
+      }
+    });
+    document.getElementById('startBarcodeScanner').addEventListener('click', async () => {
+      const status = document.getElementById('foodSearchStatus');
+      const video = document.getElementById('barcodeVideo');
+      if (status) status.textContent = 'Запрашиваем доступ к камере…';
+      try {
+        await window.KBJU.FoodSearch.startScanner(video, code => {
+          const input = document.getElementById('foodBarcode');
+          if (input) input.value = code;
+          lookupBarcode(code);
+        }, error => {
+          const currentStatus = document.getElementById('foodSearchStatus');
+          if (currentStatus) currentStatus.textContent = error.message;
+        });
+        if (status) status.textContent = 'Наведите камеру на штрихкод.';
+      } catch (error) {
+        if (status) status.textContent = error.message;
+      }
+    });
+    searchProducts('');
+  }
+
+  function foodNutritionText(product) {
+    return 'Ккал ' + num(product.kcal) + ' · Б ' + num(product.protein) +
+      ' · Ж ' + num(product.fat) + ' · У ' + num(product.carbs) + ' · Кл ' + num(product.fiber);
+  }
+
+  function openFoodEntryForm(product, notice) {
+    const food = product || {};
+    const fieldValue = key => food[key] === '' || food[key] === undefined || food[key] === null
+      ? '' : esc(food[key]);
+    openModal('Добавить продукт', `
+      ${notice ? `<p class="food-entry-notice">${esc(notice)}</p>` : ''}
+      ${food.brand ? `<p class="food-entry-brand">${esc(food.brand)}</p>` : ''}
+      <form id="foodEntryForm" class="food-entry-form">
+        <label class="wide-field"><span>Название продукта</span><input name="name" required value="${fieldValue('name')}" placeholder="Название продукта"></label>
+        <label class="wide-field"><span>Бренд (необязательно)</span><input name="brand" value="${fieldValue('brand')}"></label>
+        <label class="wide-field"><span>Штрихкод (необязательно)</span><input name="barcode" inputmode="numeric" value="${fieldValue('barcode')}"></label>
+        <p class="food-per100-note wide-field">КБЖУ и клетчатка указаны на 100 г</p>
+        <label><span>Ккал / 100 г</span><input name="kcal" type="number" min="0" step="0.1" required value="${fieldValue('kcal')}"></label>
+        <label><span>Белки, г / 100 г</span><input name="protein" type="number" min="0" step="0.1" required value="${fieldValue('protein')}"></label>
+        <label><span>Жиры, г / 100 г</span><input name="fat" type="number" min="0" step="0.1" required value="${fieldValue('fat')}"></label>
+        <label><span>Углеводы, г / 100 г</span><input name="carbs" type="number" min="0" step="0.1" required value="${fieldValue('carbs')}"></label>
+        <label><span>Клетчатка, г / 100 г</span><input name="fiber" type="number" min="0" step="0.1" required value="${fieldValue('fiber')}"></label>
+        <label><span>Вес порции, г</span><input name="grams" type="number" min="0.1" step="0.1" required value="100"></label>
+        <label><span>Приём пищи</span><select name="slot">${slots.map(slot => `<option value="${slot.id}">${slot.name}</option>`).join('')}</select></label>
+        <p class="form-error wide-field" id="foodEntryError"></p>
+        <div class="modal-actions wide-field"><button type="button" class="btn" id="foodEntryCancel">Отмена</button><button type="submit" class="btn primary">Добавить в день</button></div>
+      </form>
+    `, true);
+    document.getElementById('foodEntryCancel').addEventListener('click', closeModal);
+    document.getElementById('foodEntryForm').addEventListener('submit', event => {
+      event.preventDefault();
+      const form = event.currentTarget;
+      const values = new FormData(form);
+      const name = String(values.get('name') || '').trim();
+      const grams = Number(values.get('grams'));
+      const fields = ['kcal', 'protein', 'fat', 'carbs', 'fiber'];
+      const per100 = {};
+      if (!name) {
+        document.getElementById('foodEntryError').textContent = 'Укажите название продукта.';
+        return;
+      }
+      if (!Number.isFinite(grams) || grams <= 0) {
+        document.getElementById('foodEntryError').textContent = 'Вес порции должен быть больше 0 г.';
+        return;
+      }
+      for (const field of fields) {
+        const rawValue = String(values.get(field) || '').trim();
+        const value = Number(rawValue);
+        if (!rawValue || !Number.isFinite(value) || value < 0) {
+          document.getElementById('foodEntryError').textContent = 'Заполните все показатели на 100 г корректными числами.';
+          return;
+        }
+        per100[field] = value;
+      }
+      const slot = String(values.get('slot'));
+      const meal = {
+        id: 'food_' + Date.now(),
+        meal_type: slot, slot, name, grams,
+        kcal: Math.round(per100.kcal * grams / 100 * 10) / 10,
+        protein: Math.round(per100.protein * grams / 100 * 10) / 10,
+        fat: Math.round(per100.fat * grams / 100 * 10) / 10,
+        carbs: Math.round(per100.carbs * grams / 100 * 10) / 10,
+        fiber: Math.round(per100.fiber * grams / 100 * 10) / 10,
+        tags: []
+      };
+      if (food.emoji) meal.emoji = food.emoji;
+      const save = () => {
+        const day = Storage.ensureDay(data, window.KBJU.selectedDate);
+        day.meals.push(meal);
+        Storage.save(data);
+        let historyError = '';
+        try {
+          window.KBJU.FoodSearch.remember({
+            barcode: values.get('barcode'), name, brand: values.get('brand'),
+            kcal: per100.kcal, protein: per100.protein, fat: per100.fat,
+            carbs: per100.carbs, fiber: per100.fiber
+          });
+        } catch (error) {
+          historyError = error.message;
+        }
+        closeModal();
+        render();
+        showToast(historyError || 'Продукт добавлен в дневник');
+      };
+      if (window.KBJU.selectedDate !== todayKey()) {
+        openConfirm('Вы добавляете «' + name + '» в дневник за ' + window.KBJU.selectedDate + ' — верно?', 'Отмена', 'Да, добавить', save);
+      } else save();
+    });
   }
 
   function openSimulator() {
@@ -805,6 +1021,7 @@
     overlay.addEventListener('click', event => { if (event.target === overlay) closeModal(); });
   }
   function closeModal() {
+    if (window.KBJU.FoodSearch) window.KBJU.FoodSearch.stopScanner();
     const modal = document.getElementById('modalOverlay');
     if (modal) modal.remove();
   }
@@ -987,7 +1204,6 @@
       window.KBJU.selectedDate = button.dataset.recapDate;
       tab = 'day'; render();
     }));
-    bindQuestStartButtons();
   }
 
   function shiftRecapPeriod(amount) {
