@@ -10,6 +10,7 @@
   var recapPeriod = 'week';
   var recapAnchor = new Date();
   var weightEditingId = null;
+  var foodStoreWarning = '';
   var syncStatus = localStorage.getItem('kbju_tracker_sync_status') || 'Синхронизация ещё не выполнялась.';
   var geminiStatus = localStorage.getItem('kbju_gemini_status') || '';
   const slots = [
@@ -61,6 +62,16 @@
   }
 
   function render() {
+    try {
+      window.KBJU.FoodSearch.ensure(data);
+      foodStoreWarning = '';
+    } catch (error) {
+      console.error('Не удалось подготовить «Мои продукты»:', error);
+      if (foodStoreWarning !== error.message) {
+        foodStoreWarning = error.message;
+        setTimeout(() => showToast(error.message || 'Не удалось подготовить «Мои продукты».'), 0);
+      }
+    }
     if (window.KBJU.Quests.update(data, data.settings.goals, window.KBJU.selectedDate)) Storage.save(data);
     const day = Storage.ensureDay(data, window.KBJU.selectedDate);
     document.getElementById('app').innerHTML = `
@@ -429,12 +440,22 @@
     }), { kcal: 0, protein: 0, fat: 0, carbs: 0, grams: 0 });
     return `<section class="card meal-slot">
       <div class="slot-head"><h2>${slot.name}</h2><div class="slot-sum"><strong>${Math.round(sum.kcal)} ккал</strong><span>${sum.grams} г · Б ${num(sum.protein)} · Ж ${num(sum.fat)} · У ${num(sum.carbs)}</span></div></div>
-      ${meals.length ? meals.map(meal => `<article class="meal-item">
-        <div class="meal-main"><div class="meal-name-row"><span class="meal-emoji" aria-hidden="true">${esc(getMealEmoji(meal))}</span><strong>${esc(meal.name)}</strong></div><div class="meal-meta">${meal.grams} г · ${Math.round(meal.kcal)} ккал · Б ${num(meal.protein)} · Ж ${num(meal.fat)} · У ${num(meal.carbs)} · Кл ${num(meal.fiber)}</div>
-        <div class="tags">${(meal.tags || []).map(tag => `<span>${esc(tag)}</span>`).join('')}</div></div>
-        <div class="meal-actions"><button class="text-btn" data-edit="${esc(meal.id)}">Изменить</button><button class="text-btn danger" data-delete="${esc(meal.id)}">Удалить</button></div>
-      </article>`).join('') : `<p class="empty-slot">Пока ничего не добавлено</p>`}
+      ${meals.length ? meals.map(meal => {
+        const favorite = isFoodFavorite(meal);
+        return `<article class="meal-item">
+          <div class="meal-main"><div class="meal-name-row"><span class="meal-emoji" aria-hidden="true">${esc(getMealEmoji(meal))}</span><strong>${esc(meal.name)}</strong><button class="food-star ${favorite ? 'active' : ''}" type="button" data-meal-favorite="${esc(meal.id)}" aria-label="${favorite ? 'Убрать из избранного' : 'Добавить в избранное'}" title="Избранное">${favorite ? '★' : '☆'}</button></div><div class="meal-meta">${meal.grams} г · ${Math.round(meal.kcal)} ккал · Б ${num(meal.protein)} · Ж ${num(meal.fat)} · У ${num(meal.carbs)} · Кл ${num(meal.fiber)}</div>
+          <div class="tags">${(meal.tags || []).map(tag => `<span>${esc(tag)}</span>`).join('')}</div></div>
+          <div class="meal-actions"><button class="text-btn" data-edit="${esc(meal.id)}">Изменить</button><button class="text-btn danger" data-delete="${esc(meal.id)}">Удалить</button></div>
+        </article>`;
+      }).join('') : `<p class="empty-slot">Пока ничего не добавлено</p>`}
     </section>`;
+  }
+
+  function isFoodFavorite(product) {
+    try { return window.KBJU.FoodSearch.isFavorite(data, product); } catch (error) {
+      console.error('Не удалось проверить избранное:', error);
+      return false;
+    }
   }
 
   function renderScoreCard(day, evaluation) {
@@ -615,6 +636,20 @@
         Storage.save(data); closeModal(); render();
       });
     }));
+    document.querySelectorAll('[data-meal-favorite]').forEach(button => button.addEventListener('click', event => {
+      event.stopPropagation();
+      const day = Storage.ensureDay(data, window.KBJU.selectedDate);
+      const meal = day.meals.find(item => item.id === button.dataset.mealFavorite);
+      if (!meal) return;
+      try {
+        const favorite = window.KBJU.FoodSearch.toggleFavorite(meal, data, true);
+        Storage.save(data);
+        render();
+        showToast(favorite ? 'Продукт сохранён в «Моих продуктах» и избранном' : 'Продукт убран из избранного');
+      } catch (error) {
+        showToast(error.message || 'Не удалось обновить избранное');
+      }
+    }));
     document.querySelectorAll('[data-satiety]').forEach(btn => btn.addEventListener('click', () => {
       const day = Storage.ensureDay(data, window.KBJU.selectedDate);
       day.satiety = Number(btn.dataset.satiety); Storage.save(data); render();
@@ -673,30 +708,58 @@
   function openFoodSearch() {
     let localProducts = [];
     let remoteProducts = [];
-    openModal('Добавить из базы / Сканер', `
-      <form id="foodSearchForm" class="food-search-form">
-        <label><span>Поиск продукта</span><input id="foodQuery" type="search" placeholder="Например, овсяные хлопья"></label>
-        <button class="btn primary" type="submit">Найти продукты</button>
-      </form>
-      <p id="foodSearchStatus" class="food-search-status" aria-live="polite"></p>
-      <div id="foodSearchResults" class="food-search-results"></div>
-      <div class="barcode-search card">
-        <h3>Поиск по штрихкоду</h3>
-        <div class="barcode-search-row"><input id="foodBarcode" inputmode="numeric" autocomplete="off" placeholder="Введите цифры штрихкода">
-          <button class="btn" type="button" id="lookupBarcode">Найти</button>
-          <button class="btn" type="button" id="startBarcodeScanner">Сканировать штрихкод</button></div>
-        <video id="barcodeVideo" class="barcode-video" playsinline muted hidden></video>
-        <p class="muted-caption">Поиск в общей базе требует подключения к интернету. Камера доступна по HTTPS; при необходимости введите штрихкод вручную.</p>
+    let quickProducts = [];
+    let activeTab = 'recent';
+    openModal('Мои продукты и поиск', `
+      <div class="food-tabs" role="tablist" aria-label="Списки продуктов">
+        <button type="button" class="food-tab" data-food-tab="favorites">Избранное</button>
+        <button type="button" class="food-tab active" data-food-tab="recent" aria-selected="true">Недавние</button>
+        <button type="button" class="food-tab" data-food-tab="frequent">Частые</button>
+        <button type="button" class="food-tab" data-food-tab="database">Поиск и сканер</button>
       </div>
+      <section id="foodQuickPanel" class="food-quick-panel">
+        <div id="foodQuickResults" class="food-search-results"></div>
+      </section>
+      <section id="foodDatabasePanel" hidden>
+        <form id="foodSearchForm" class="food-search-form">
+          <label><span>Поиск продукта</span><input id="foodQuery" type="search" placeholder="Например, овсяные хлопья"></label>
+          <button class="btn primary" type="submit">Найти продукты</button>
+        </form>
+        <p id="foodSearchStatus" class="food-search-status" aria-live="polite">Поиск в общей базе требует подключения к интернету.</p>
+        <div id="foodSearchResults" class="food-search-results"></div>
+        <div class="barcode-search card">
+          <h3>Поиск по штрихкоду</h3>
+          <div class="barcode-search-row"><input id="foodBarcode" inputmode="numeric" autocomplete="off" placeholder="Введите цифры штрихкода">
+            <button class="btn" type="button" id="lookupBarcode">Найти</button>
+            <button class="btn" type="button" id="startBarcodeScanner">Сканировать штрихкод</button></div>
+          <p class="muted-caption">Камера доступна по HTTPS; если она недоступна, введите штрихкод вручную.</p>
+        </div>
+      </section>
     `, true);
 
     const renderList = (title, items, source) => '<section class="food-results-group"><h3>' + esc(title) + '</h3>' +
-      (items.length ? items.map((product, index) => `<article class="food-result">
-        <div class="food-result-info"><strong>${esc(product.name)}</strong>
-          ${product.brand ? `<span class="food-brand">${esc(product.brand)}</span>` : ''}
-          <small>${foodNutritionText(product)} на 100 г</small></div>
-        <button class="btn" type="button" data-food-source="${source}" data-food-index="${index}">Добавить</button>
-      </article>`).join('') : '<p class="empty-slot">Ничего не найдено</p>') + '</section>';
+      (items.length ? items.map((product, index) => {
+        const favorite = isFoodFavorite(product);
+        return `<article class="food-result" data-food-card-source="${source}" data-food-card-index="${index}">
+          <div class="food-result-info"><strong>${esc(product.name)}</strong>
+            ${product.brand ? `<span class="food-brand">${esc(product.brand)}</span>` : ''}
+            <small>${foodNutritionText(product)} на 100 г</small></div>
+          <button class="food-star ${favorite ? 'active' : ''}" type="button" data-food-favorite-source="${source}" data-food-index="${index}" aria-label="${favorite ? 'Убрать из избранного' : 'Добавить в избранное'}" title="Избранное">${favorite ? '★' : '☆'}</button>
+          <button class="btn" type="button" data-food-source="${source}" data-food-index="${index}">Добавить</button>
+        </article>`;
+      }).join('') : '<p class="empty-slot">Ничего не найдено</p>') + '</section>';
+    const renderQuick = () => {
+      const container = document.getElementById('foodQuickResults');
+      if (!container) return;
+      try {
+        quickProducts = window.KBJU.FoodSearch.list(data, activeTab);
+        const titles = { favorites: 'Избранное', recent: 'Недавно добавленные', frequent: 'Часто используемые' };
+        container.innerHTML = renderList(titles[activeTab], quickProducts, 'quick');
+      } catch (error) {
+        quickProducts = [];
+        container.innerHTML = `<section class="food-results-group"><p class="food-entry-notice">${esc(error.message || 'Не удалось прочитать «Мои продукты».')}</p></section>`;
+      }
+    };
     const renderResults = () => {
       const container = document.getElementById('foodSearchResults');
       if (!container) return;
@@ -708,7 +771,7 @@
       if (!status) return;
       status.textContent = 'Ищем в локальной истории и общей базе…';
       try {
-        const result = await window.KBJU.FoodSearch.search(query);
+        const result = await window.KBJU.FoodSearch.search(query, data);
         if (!document.getElementById('foodSearchStatus')) return;
         localProducts = result.local;
         remoteProducts = result.remote;
@@ -725,13 +788,49 @@
         renderResults();
       }
     };
-    document.getElementById('foodSearchResults').addEventListener('click', event => {
-      const button = event.target.closest('[data-food-index]');
-      if (!button) return;
-      const products = button.dataset.foodSource === 'local' ? localProducts : remoteProducts;
-      const product = products[Number(button.dataset.foodIndex)];
-      if (product) openFoodEntryForm(product, '');
-    });
+    document.querySelectorAll('[data-food-tab]').forEach(button => button.addEventListener('click', () => {
+      activeTab = button.dataset.foodTab;
+      document.querySelectorAll('[data-food-tab]').forEach(tabButton => {
+        const selected = tabButton.dataset.foodTab === activeTab;
+        tabButton.classList.toggle('active', selected);
+        tabButton.setAttribute('aria-selected', selected ? 'true' : 'false');
+      });
+      const quickPanel = document.getElementById('foodQuickPanel');
+      const databasePanel = document.getElementById('foodDatabasePanel');
+      quickPanel.hidden = activeTab === 'database';
+      databasePanel.hidden = activeTab !== 'database';
+      if (activeTab !== 'database') renderQuick();
+    }));
+    const handleProductAction = event => {
+      const favoriteButton = event.target.closest('[data-food-favorite-source]');
+      if (favoriteButton) {
+        event.preventDefault();
+        event.stopPropagation();
+        const source = favoriteButton.dataset.foodFavoriteSource;
+        const products = source === 'quick' ? quickProducts : source === 'local' ? localProducts : remoteProducts;
+        const product = products[Number(favoriteButton.dataset.foodIndex)];
+        if (!product) return;
+        try {
+          window.KBJU.FoodSearch.toggleFavorite(product, data, false);
+          Storage.save(data);
+          if (source === 'quick') renderQuick();
+          else renderResults();
+        } catch (error) {
+          showToast(error.message || 'Не удалось обновить избранное');
+        }
+        return;
+      }
+      const addButton = event.target.closest('[data-food-source]');
+      const card = event.target.closest('[data-food-card-source]');
+      if (!addButton && !(card && card.dataset.foodCardSource === 'quick')) return;
+      const source = addButton ? addButton.dataset.foodSource : card.dataset.foodCardSource;
+      const products = source === 'quick' ? quickProducts : source === 'local' ? localProducts : remoteProducts;
+      const index = addButton ? addButton.dataset.foodIndex : card.dataset.foodCardIndex;
+      const product = products[Number(index)];
+      if (product) openFoodEntryForm(product, '', source === 'quick');
+    };
+    document.getElementById('foodQuickResults').addEventListener('click', handleProductAction);
+    document.getElementById('foodSearchResults').addEventListener('click', handleProductAction);
     document.getElementById('foodSearchForm').addEventListener('submit', event => {
       event.preventDefault();
       searchProducts(document.getElementById('foodQuery').value);
@@ -745,20 +844,20 @@
       }
       if (status) status.textContent = 'Ищем товар по штрихкоду…';
       try {
-        const result = await window.KBJU.FoodSearch.findByBarcode(code);
+        const result = await window.KBJU.FoodSearch.findByBarcode(code, data);
         if (!document.getElementById('foodSearchStatus')) return;
         if (result.product) {
-          openFoodEntryForm(result.product, '');
+          openFoodEntryForm(result.product, '', false, true);
         } else {
           openFoodEntryForm(
-            { barcode: code, name: '', brand: '', kcal: '', protein: '', fat: '', carbs: '', fiber: '' },
+            { barcode: code, name: '', brand: '', kcal100: '', protein100: '', fat100: '', carbs100: '', fiber100: '' },
             'Товар не найден в базе. Введите название и КБЖУ вручную — продукт сохранится в «Мои продукты» под этим штрихкодом.'
           );
         }
       } catch (error) {
         if (!document.getElementById('foodSearchStatus')) return;
         openFoodEntryForm(
-          { barcode: code, name: '', brand: '', kcal: '', protein: '', fat: '', carbs: '', fiber: '' },
+          { barcode: code, name: '', brand: '', kcal100: '', protein100: '', fat100: '', carbs100: '', fiber100: '' },
           (error.message || 'Не удалось выполнить поиск по штрихкоду.') + ' Можно заполнить КБЖУ вручную и сохранить продукт локально.'
         );
       }
@@ -772,61 +871,205 @@
         lookupBarcode(event.currentTarget.value);
       }
     });
-    document.getElementById('startBarcodeScanner').addEventListener('click', async () => {
-      const status = document.getElementById('foodSearchStatus');
-      const video = document.getElementById('barcodeVideo');
-      if (status) status.textContent = 'Запрашиваем доступ к камере…';
-      try {
-        await window.KBJU.FoodSearch.startScanner(video, code => {
-          const input = document.getElementById('foodBarcode');
-          if (input) input.value = code;
-          lookupBarcode(code);
-        }, error => {
-          const currentStatus = document.getElementById('foodSearchStatus');
-          if (currentStatus) currentStatus.textContent = error.message;
-        });
-        if (status) status.textContent = 'Наведите камеру на штрихкод.';
-      } catch (error) {
-        if (status) status.textContent = error.message;
-      }
+    document.getElementById('startBarcodeScanner').addEventListener('click', () => {
+      openScannerOverlay(lookupBarcode);
     });
-    searchProducts('');
+    renderQuick();
+  }
+
+  function openScannerOverlay(onCode) {
+    const overlay = document.createElement('section');
+    overlay.className = 'scanner-overlay';
+    overlay.id = 'scannerOverlay';
+    overlay.setAttribute('role', 'dialog');
+    overlay.setAttribute('aria-modal', 'true');
+    overlay.setAttribute('aria-labelledby', 'scannerTitle');
+    overlay.innerHTML = `
+      <button class="scanner-close" type="button" id="scannerClose" aria-label="Закрыть сканер">‹ <span>Закрыть</span></button>
+      <header class="scanner-header">
+        <h1 id="scannerTitle">Сканируйте штрихкод</h1>
+        <p>Поместите красную линию поперёк штрихкода</p>
+      </header>
+      <div class="scanner-stage" id="scannerStage">
+        <video id="scannerVideo" playsinline muted aria-label="Изображение с камеры"></video>
+        <div class="scanner-vignette" aria-hidden="true">
+          <div class="scanner-target">
+            <div class="scanner-laser"></div>
+          </div>
+        </div>
+      </div>
+      <p class="scanner-status" id="scannerStatus" role="status">Подключаем камеру…</p>
+      <footer class="scanner-footer">
+        <button class="scanner-manual-toggle" type="button" id="scannerManual">Ввести код вручную</button>
+        <form class="scanner-manual-form" id="scannerManualForm" hidden>
+          <label for="scannerManualCode">Штрихкод</label>
+          <div class="scanner-manual-row">
+            <input id="scannerManualCode" inputmode="numeric" autocomplete="off" placeholder="Введите цифры кода">
+            <button class="btn primary" type="submit">Найти продукт</button>
+          </div>
+        </form>
+      </footer>
+    `;
+    document.body.appendChild(overlay);
+    document.body.classList.add('scanner-open');
+    const video = overlay.querySelector('#scannerVideo');
+    const status = overlay.querySelector('#scannerStatus');
+    const stage = overlay.querySelector('#scannerStage');
+    const manualToggle = overlay.querySelector('#scannerManual');
+    const manualForm = overlay.querySelector('#scannerManualForm');
+    const manualInput = overlay.querySelector('#scannerManualCode');
+    let closed = false;
+    const close = () => {
+      if (closed) return;
+      closed = true;
+      window.KBJU.FoodSearch.stopScanner();
+      document.removeEventListener('keydown', onKeyDown);
+      document.body.classList.remove('scanner-open');
+      overlay.remove();
+    };
+    const onKeyDown = event => {
+      if (event.key === 'Escape') close();
+    };
+    const finish = code => {
+      close();
+      onCode(code);
+    };
+    overlay.querySelector('#scannerClose').addEventListener('click', close);
+    manualToggle.addEventListener('click', () => {
+      window.KBJU.FoodSearch.stopScanner();
+      stage.hidden = true;
+      status.textContent = 'Введите код со штрихкода.';
+      manualToggle.hidden = true;
+      manualForm.hidden = false;
+      manualInput.focus();
+    });
+    manualForm.addEventListener('submit', event => {
+      event.preventDefault();
+      const code = manualInput.value.trim();
+      if (!/^\d{6,20}$/.test(code)) {
+        status.textContent = 'Введите штрихкод из 6–20 цифр.';
+        return;
+      }
+      finish(code);
+    });
+    document.addEventListener('keydown', onKeyDown);
+    window.KBJU.FoodSearch.startScanner(video, finish, error => {
+      if (!closed) status.textContent = error.message;
+    }).then(() => {
+      if (!closed && !stage.hidden) status.textContent = 'Наведите камеру на штрихкод.';
+    }).catch(error => {
+      if (!closed) status.textContent = error.message;
+    });
   }
 
   function foodNutritionText(product) {
-    return 'Ккал ' + num(product.kcal) + ' · Б ' + num(product.protein) +
-      ' · Ж ' + num(product.fat) + ' · У ' + num(product.carbs) + ' · Кл ' + num(product.fiber);
+    return 'Ккал ' + num(product.kcal100) + ' · Б ' + num(product.protein100) +
+      ' · Ж ' + num(product.fat100) + ' · У ' + num(product.carbs100) + ' · Кл ' + num(product.fiber100);
   }
 
-  function openFoodEntryForm(product, notice) {
+  function openFoodEntryForm(product, notice, quickMode, barcodeLocked) {
     const food = product || {};
-    const fieldValue = key => food[key] === '' || food[key] === undefined || food[key] === null
-      ? '' : esc(food[key]);
-    openModal('Добавить продукт', `
-      ${notice ? `<p class="food-entry-notice">${esc(notice)}</p>` : ''}
-      ${food.brand ? `<p class="food-entry-brand">${esc(food.brand)}</p>` : ''}
-      <form id="foodEntryForm" class="food-entry-form">
+    const fieldValue = key => food[key] === '' || food[key] === undefined || food[key] === null ? '' : esc(food[key]);
+    const value100 = key => food[key + '100'] !== undefined ? food[key + '100'] : food[key];
+    let favorite = false;
+    if (barcodeLocked) {
+      try { favorite = window.KBJU.FoodSearch.isFavorite(data, food); } catch (error) {
+        console.error('Не удалось прочитать избранное продукта:', error);
+      }
+    }
+    const macroValues = {
+      kcal: Number(food.kcal100) || 0,
+      protein: Number(food.protein100) || 0,
+      fat: Number(food.fat100) || 0,
+      carbs: Number(food.carbs100) || 0,
+      fiber: Number(food.fiber100) || 0
+    };
+    const lockedFields = `
+        <div class="food-locked-card wide-field">
+          <div class="food-locked-heading">
+            <div><strong>${esc(food.name)}</strong>${food.brand ? `<span>${esc(food.brand)}</span>` : ''}</div>
+            <button class="food-star food-entry-favorite ${favorite ? 'active' : ''}" type="button" id="foodEntryFavorite"
+              aria-label="${favorite ? 'Убрать из избранного' : 'Добавить в избранное'}">${favorite ? '★ Избранное' : '☆ В избранное'}</button>
+          </div>
+          ${food.barcode ? `<small class="food-locked-barcode">Штрихкод: ${esc(food.barcode)}</small>` : ''}
+          <p class="food-per100-note">Пищевая ценность на 100 г</p>
+          <div class="food-nutrition-grid">
+            <div><span>Ккал</span><strong>${num(macroValues.kcal)}</strong></div>
+            <div><span>Белки</span><strong>${num(macroValues.protein)} г</strong></div>
+            <div><span>Жиры</span><strong>${num(macroValues.fat)} г</strong></div>
+            <div><span>Углеводы</span><strong>${num(macroValues.carbs)} г</strong></div>
+            <div><span>Клетчатка</span><strong>${num(macroValues.fiber)} г</strong></div>
+          </div>
+        </div>
+        <label><span>Вес, г</span><input name="grams" type="number" min="0.1" step="0.1" required value="100"></label>
+        <label><span>Приём пищи</span><select name="slot">${slots.map(slot => `<option value="${slot.id}">${slot.name}</option>`).join('')}</select></label>
+        <div class="food-serving-preview wide-field" id="foodServingPreview" aria-live="polite"></div>
+    `;
+    const quickFields = `
+        <div class="food-quick-summary wide-field"><strong>${esc(food.name)}</strong>
+          ${food.brand ? `<span>${esc(food.brand)}</span>` : ''}
+          <small>${foodNutritionText(food)} на 100 г</small></div>
+        <label><span>Вес порции, г</span><input name="grams" type="number" min="0.1" step="0.1" required value="100"></label>
+        <label><span>Приём пищи</span><select name="slot">${slots.map(slot => `<option value="${slot.id}">${slot.name}</option>`).join('')}</select></label>
+    `;
+    const editableFields = `
         <label class="wide-field"><span>Название продукта</span><input name="name" required value="${fieldValue('name')}" placeholder="Название продукта"></label>
         <label class="wide-field"><span>Бренд (необязательно)</span><input name="brand" value="${fieldValue('brand')}"></label>
         <label class="wide-field"><span>Штрихкод (необязательно)</span><input name="barcode" inputmode="numeric" value="${fieldValue('barcode')}"></label>
         <p class="food-per100-note wide-field">КБЖУ и клетчатка указаны на 100 г</p>
-        <label><span>Ккал / 100 г</span><input name="kcal" type="number" min="0" step="0.1" required value="${fieldValue('kcal')}"></label>
-        <label><span>Белки, г / 100 г</span><input name="protein" type="number" min="0" step="0.1" required value="${fieldValue('protein')}"></label>
-        <label><span>Жиры, г / 100 г</span><input name="fat" type="number" min="0" step="0.1" required value="${fieldValue('fat')}"></label>
-        <label><span>Углеводы, г / 100 г</span><input name="carbs" type="number" min="0" step="0.1" required value="${fieldValue('carbs')}"></label>
-        <label><span>Клетчатка, г / 100 г</span><input name="fiber" type="number" min="0" step="0.1" required value="${fieldValue('fiber')}"></label>
+        <label><span>Ккал / 100 г</span><input name="kcal" type="number" min="0" step="0.1" required value="${esc(value100('kcal'))}"></label>
+        <label><span>Белки, г / 100 г</span><input name="protein" type="number" min="0" step="0.1" required value="${esc(value100('protein'))}"></label>
+        <label><span>Жиры, г / 100 г</span><input name="fat" type="number" min="0" step="0.1" required value="${esc(value100('fat'))}"></label>
+        <label><span>Углеводы, г / 100 г</span><input name="carbs" type="number" min="0" step="0.1" required value="${esc(value100('carbs'))}"></label>
+        <label><span>Клетчатка, г / 100 г</span><input name="fiber" type="number" min="0" step="0.1" required value="${esc(value100('fiber'))}"></label>
         <label><span>Вес порции, г</span><input name="grams" type="number" min="0.1" step="0.1" required value="100"></label>
         <label><span>Приём пищи</span><select name="slot">${slots.map(slot => `<option value="${slot.id}">${slot.name}</option>`).join('')}</select></label>
+    `;
+    openModal(quickMode ? 'Быстрое добавление' : 'Добавить продукт', `
+      ${notice ? `<p class="food-entry-notice">${esc(notice)}</p>` : ''}
+      <form id="foodEntryForm" class="food-entry-form">
+        ${barcodeLocked ? lockedFields : quickMode ? quickFields : editableFields}
         <p class="form-error wide-field" id="foodEntryError"></p>
         <div class="modal-actions wide-field"><button type="button" class="btn" id="foodEntryCancel">Отмена</button><button type="submit" class="btn primary">Добавить в день</button></div>
       </form>
     `, true);
+    const form = document.getElementById('foodEntryForm');
+    const updateServingPreview = () => {
+      if (!barcodeLocked) return;
+      const grams = Number(form.elements.grams.value) || 0;
+      const preview = document.getElementById('foodServingPreview');
+      const values = [
+        ['Ккал', macroValues.kcal], ['Белки', macroValues.protein], ['Жиры', macroValues.fat],
+        ['Углеводы', macroValues.carbs], ['Клетчатка', macroValues.fiber]
+      ];
+      preview.innerHTML = `<span>Итого для порции ${num(grams)} г:</span>` + values.map(item =>
+        `<strong>${item[0]} ${num(Math.round(item[1] * grams / 100 * 10) / 10)}${item[0] === 'Ккал' ? '' : ' г'}</strong>`
+      ).join('');
+    };
     document.getElementById('foodEntryCancel').addEventListener('click', closeModal);
-    document.getElementById('foodEntryForm').addEventListener('submit', event => {
+    if (barcodeLocked) {
+      const favoriteButton = document.getElementById('foodEntryFavorite');
+      favoriteButton.addEventListener('click', () => {
+        try {
+          favorite = window.KBJU.FoodSearch.toggleFavorite(food, data, false);
+          food.isFavorite = favorite;
+          Storage.save(data);
+          favoriteButton.classList.toggle('active', favorite);
+          favoriteButton.textContent = favorite ? '★ Избранное' : '☆ В избранное';
+          favoriteButton.setAttribute('aria-label', favorite ? 'Убрать из избранного' : 'Добавить в избранное');
+        } catch (error) {
+          showToast(error.message || 'Не удалось сохранить избранное');
+        }
+      });
+      form.elements.grams.addEventListener('input', updateServingPreview);
+      updateServingPreview();
+    }
+    form.addEventListener('submit', event => {
       event.preventDefault();
-      const form = event.currentTarget;
       const values = new FormData(form);
-      const name = String(values.get('name') || '').trim();
+      const name = quickMode || barcodeLocked ? String(food.name || '').trim() : String(values.get('name') || '').trim();
+      const brand = quickMode || barcodeLocked ? String(food.brand || '') : String(values.get('brand') || '').trim();
+      const barcode = quickMode || barcodeLocked ? String(food.barcode || '') : String(values.get('barcode') || '').trim();
       const grams = Number(values.get('grams'));
       const fields = ['kcal', 'protein', 'fat', 'carbs', 'fiber'];
       const per100 = {};
@@ -838,14 +1081,18 @@
         document.getElementById('foodEntryError').textContent = 'Вес порции должен быть больше 0 г.';
         return;
       }
-      for (const field of fields) {
-        const rawValue = String(values.get(field) || '').trim();
-        const value = Number(rawValue);
-        if (!rawValue || !Number.isFinite(value) || value < 0) {
-          document.getElementById('foodEntryError').textContent = 'Заполните все показатели на 100 г корректными числами.';
-          return;
+      if (quickMode || barcodeLocked) {
+        fields.forEach(field => { per100[field] = Number(food[field + '100']) || 0; });
+      } else {
+        for (const field of fields) {
+          const rawValue = String(values.get(field) || '').trim();
+          const value = Number(rawValue);
+          if (!rawValue || !Number.isFinite(value) || value < 0) {
+            document.getElementById('foodEntryError').textContent = 'Заполните все показатели на 100 г корректными числами.';
+            return;
+          }
+          per100[field] = value;
         }
-        per100[field] = value;
       }
       const slot = String(values.get('slot'));
       const meal = {
@@ -856,23 +1103,24 @@
         fat: Math.round(per100.fat * grams / 100 * 10) / 10,
         carbs: Math.round(per100.carbs * grams / 100 * 10) / 10,
         fiber: Math.round(per100.fiber * grams / 100 * 10) / 10,
-        tags: []
+        tags: [], brand, barcode, foodId: food.id || ''
       };
       if (food.emoji) meal.emoji = food.emoji;
       const save = () => {
         const day = Storage.ensureDay(data, window.KBJU.selectedDate);
         day.meals.push(meal);
-        Storage.save(data);
         let historyError = '';
         try {
-          window.KBJU.FoodSearch.remember({
-            barcode: values.get('barcode'), name, brand: values.get('brand'),
-            kcal: per100.kcal, protein: per100.protein, fat: per100.fat,
-            carbs: per100.carbs, fiber: per100.fiber
-          });
+          const savedFood = window.KBJU.FoodSearch.remember({
+            id: food.id, barcode, name, brand,
+            kcal100: per100.kcal, protein100: per100.protein, fat100: per100.fat,
+            carbs100: per100.carbs, fiber100: per100.fiber
+          }, data);
+          meal.foodId = savedFood.id;
         } catch (error) {
           historyError = error.message;
         }
+        Storage.save(data);
         closeModal();
         render();
         showToast(historyError || 'Продукт добавлен в дневник');

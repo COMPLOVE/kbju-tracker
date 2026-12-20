@@ -18,7 +18,7 @@
         foodRules: DEFAULT_FOOD_RULES,
         geminiApiKey: '', geminiModel: 'gemini-2.5-flash', githubToken: '', githubGistId: ''
       },
-      days: {}, weights: [], quests: { mode: 'daily', active: null, streak: 0, history: [], days: {} },
+      days: {}, weights: [], myFoods: [], quests: { mode: 'daily', active: null, streak: 0, history: [], days: {} },
       medals: [], recaps: { weeks: {}, months: {}, years: {} }
     };
   }
@@ -33,6 +33,12 @@
     delete result.settings.theme;
     result.days = data.days && typeof data.days === 'object' ? data.days : {};
     result.weights = Array.isArray(data.weights) ? data.weights : [];
+    const savedFoods = Array.isArray(data.myFoods) || (data.myFoods && typeof data.myFoods === 'object')
+      ? data.myFoods : data.customFoods;
+    result.myFoods = Array.isArray(savedFoods) ? savedFoods
+      : savedFoods && typeof savedFoods === 'object' ? Object.keys(savedFoods).map(id =>
+        Object.assign({ id }, savedFoods[id] || {})) : [];
+    delete result.customFoods;
     result.quests = Object.assign({}, base.quests, data.quests || {});
     result.medals = Array.isArray(data.medals) ? data.medals : [];
     result.recaps = Object.assign({}, base.recaps, data.recaps || {});

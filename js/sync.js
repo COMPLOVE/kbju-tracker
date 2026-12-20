@@ -46,6 +46,8 @@
   async function push(token, gistId, data) {
     if (!token) throw new Error('Введите GitHub Token перед синхронизацией.');
     const backup = JSON.parse(JSON.stringify(data));
+    backup.myFoods = Array.isArray(backup.myFoods) ? backup.myFoods : [];
+    delete backup.customFoods;
     if (backup.settings) {
       backup.settings.githubToken = '';
       backup.settings.githubGistId = '';
